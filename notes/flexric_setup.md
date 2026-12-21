@@ -80,6 +80,20 @@ that.
 
 ## 2. Build (once per node)
 
+**One command (fresh node):** the deploy script has a role that does 2a and 2b in the right order:
+```
+bash /local/repository/file_transfer.sh                # PDCP changes into the source tree first (as for "ran")
+bash /local/repository/deploy-oai.sh ran_flexric       # instead of "deploy-oai.sh ran"
+```
+`ran_flexric` = `ran` plus FlexRIC:
+1. installs the packages and runs `build_oai -I`;
+2. runs `flexric/build_flexric.sh` (2a);
+3. builds `build_oai --gNB --nrUE -w SIMU --build-e2 --ninja -C` (2b).
+
+FlexRIC must come before the gNB build: `--build-e2` compiles the E2 agent from the FlexRIC source that
+`build_flexric.sh` puts into the OAI tree. Use 2a/2b by hand on a node that already has OAI built, or to
+rebuild one part.
+
 ### 2a. FlexRIC and the xApp
 
 OAI v2.3.0 pins FlexRIC commit `df754a85` (13 May 2025) as its submodule `openair2/E2AP/flexric`. RIC,

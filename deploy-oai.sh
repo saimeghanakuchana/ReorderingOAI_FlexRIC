@@ -130,6 +130,21 @@ function setup_ran_node {
     echo cloning and building oai ran... done.
 }
 
+function setup_ran_flexric_node {
+    # gNB + UE with the E2 agent, plus FlexRIC (nearRT-RIC, service models, our xApp).
+    # Order matters: `build_oai --build-e2` compiles the gNB's E2 agent from
+    # openair2/E2AP/flexric, which is empty in this copy of the tree (no .git, so OAI's own
+    # `git submodule update` cannot fill it). build_flexric.sh puts FlexRIC there at the commit OAI
+    # pins, builds it with gcc-12 and installs the service models to /usr/local/lib/flexric/.
+    echo building flexric and oai ran with e2 agent...
+    cd "$RAN_WORKING_DIR/cmake_targets"
+    ./build_oai -I
+    OAI_DIR="$RAN_WORKING_DIR" bash /local/repository/flexric/build_flexric.sh
+    cd "$RAN_WORKING_DIR/cmake_targets"
+    ./build_oai $BUILD_ARGS -w SIMU --build-e2 --ninja -C
+    echo building flexric and oai ran with e2 agent... done.
+}
+
 function configure_nodeb {
     echo configuring nodeb...
     mkdir -p $SRCDIR/etc
@@ -181,6 +196,12 @@ elif [ $NODE_ROLE == "ran" ]; then
     BUILD_ARGS="--gNB --nrUE"
     install_ran_packages
     setup_ran_node
+    configure_nodeb
+elif [ $NODE_ROLE == "ran_flexric" ]; then
+    # as "ran", plus FlexRIC and the E2 agent (notes/flexric_setup.md)
+    BUILD_ARGS="--gNB --nrUE"
+    install_ran_packages
+    setup_ran_flexric_node
     configure_nodeb
 fi
 
