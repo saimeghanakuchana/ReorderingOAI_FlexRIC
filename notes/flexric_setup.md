@@ -80,61 +80,43 @@ that.
 
 ## 2. Build (once per node)
 
-**One command (fresh node):** the deploy script has a role that does 2a and 2b in the right order:
+### 2a. Build everything: `deploy-oai.sh ran_flexric`
+
 ```
 bash /local/repository/file_transfer.sh                # PDCP changes into the source tree first (as for "ran")
 bash /local/repository/deploy-oai.sh ran_flexric       # instead of "deploy-oai.sh ran"
 ```
-`ran_flexric` = `ran` plus FlexRIC:
+`ran_flexric` = `ran` plus FlexRIC, in this order:
 1. installs the packages and runs `build_oai -I`;
-2. runs `flexric/build_flexric.sh` (2a);
-3. builds `build_oai --gNB --nrUE -w SIMU --build-e2 --ninja -C` (2b).
+2. runs `flexric/build_flexric.sh`, which:
+   - installs `libsctp-dev libpcre2-dev cmake ninja-build gcc-12`;
+   - puts FlexRIC into `/mydata/openairinterface5g/openair2/E2AP/flexric` at the commit OAI v2.3.0 pins
+     (`df754a85`; clones it, because the `/mydata` copy of OAI has no `.git` for `git submodule update`);
+   - adds the xApp to FlexRIC's build;
+   - builds with gcc-12 (FlexRIC does not support gcc-11, the Ubuntu 22.04 default);
+   - installs the service models to `/usr/local/lib/flexric/` (the gNBs' `sm_dir`) and the config to
+     `/usr/local/etc/flexric/flexric.conf`;
+3. builds the gNB and UE with the E2 agent: `build_oai --gNB --nrUE -w SIMU --build-e2 --ninja -C`.
 
-FlexRIC must come before the gNB build: `--build-e2` compiles the E2 agent from the FlexRIC source that
-`build_flexric.sh` puts into the OAI tree. Use 2a/2b by hand on a node that already has OAI built, or to
-rebuild one part.
+FlexRIC comes first because `--build-e2` compiles the gNB's E2 agent from that same FlexRIC source. RIC,
+service models and E2 agent must come from the same FlexRIC with the same E2AP/KPM versions (both default:
+E2AP v2, KPM v2.03).
 
-### 2a. FlexRIC and the xApp
-
-OAI v2.3.0 pins FlexRIC commit `df754a85` (13 May 2025) as its submodule `openair2/E2AP/flexric`. RIC,
-service models and the gNB's E2 agent must come from the same FlexRIC, built with the same E2AP/KPM
-versions (both default: E2AP v2, KPM v2.03).
-
+Check afterwards:
 ```
-cd /local/repository/flexric
-./build_flexric.sh
-```
-
-What it does:
-1. Installs the packages (`libsctp-dev libpcre2-dev cmake ninja-build gcc-12`).
-2. Puts FlexRIC at the pinned commit into `/mydata/openairinterface5g/openair2/E2AP/flexric`.
-   - It clones it if the folder is empty. `deploy-oai.sh` copies the OAI tree without `.git`, so
-     `git submodule update` cannot fill it.
-   - It warns if an existing checkout is at another commit.
-3. Adds the xApp to FlexRIC's example build.
-4. Builds with gcc-12 (FlexRIC does not support gcc-11, the Ubuntu 22.04 default).
-5. Installs:
-   - the service models to `/usr/local/lib/flexric/` (the gNB's `sm_dir`);
-   - the config to `/usr/local/etc/flexric/flexric.conf` (RIC address 127.0.0.1).
-
-Other trees: `OAI_DIR=/path ./build_flexric.sh`. After editing the xApp: `./build_flexric.sh --xapp`.
-
-Check:
-```
-ls /usr/local/lib/flexric/                          # libmac_sm.so librlc_sm.so libpdcp_sm.so ... 
+ls /usr/local/lib/flexric/                          # libmac_sm.so librlc_sm.so libpdcp_sm.so ...
 F=/mydata/openairinterface5g/openair2/E2AP/flexric/build
 ls $F/examples/ric/nearRT-RIC $F/examples/xApp/c/monitor/xapp_mp_ran_stats
 ```
 
-### 2b. The gNB with the E2 agent
+### 2b. Partial rebuilds (only when needed)
 
-Rebuild the same OAI tree as before, with the PDCP changes in place (runbook step 0), adding `--build-e2`:
-```
-cd /mydata/openairinterface5g/cmake_targets
-./build_oai --gNB --nrUE -w SIMU --build-e2 --ninja
-```
-Keep any other flags you normally use (e.g. `-w USRP` from `deploy-oai.sh`). The UE binary does not
-change, but building it again does no harm.
+| Situation | Command |
+|---|---|
+| Edited the xApp (`flexric/xapp_mp_ran_stats.c`) | `cd /local/repository/flexric && ./build_flexric.sh --xapp` |
+| Changed PDCP files / other OAI code | `file_transfer.sh` into the tree you build, then `cd /mydata/openairinterface5g/cmake_targets && ./build_oai --gNB --nrUE -w SIMU --build-e2 --ninja` (keep `--build-e2`, or the gNBs lose the E2 agent) |
+| Node already has OAI built, no FlexRIC yet | `cd /local/repository/flexric && ./build_flexric.sh`, then the `build_oai ... --build-e2` line above |
+| OAI tree somewhere else | `OAI_DIR=/path ./build_flexric.sh` |
 
 ### 2c. gNB configs
 
@@ -281,7 +263,7 @@ These come from reading OAI and FlexRIC source, not from measurements:
 
 | Symptom | Cause / fix |
 |---|---|
-| gNB log has no `RCconfig_NR_E2agent` line | Binary built without `--build-e2` (step 2b), or a different binary is started. |
+| gNB log has no `RCconfig_NR_E2agent` line | Binary built without `--build-e2` (a rebuild without it, see 2b), or a different binary is started. |
 | gNB: `Please, specify the directory where the SMs are located` | `e2_agent` section missing in that gNB config (step 2c). |
 | gNB: cannot load `/usr/local/lib/flexric/lib*_sm.so` | FlexRIC not installed (`build_flexric.sh`), or installed from a different FlexRIC than the E2 agent was built with: rebuild both from the same tree. |
 | RIC shows only one E2 node | The other gNB has no E2 agent / no `e2_agent` section, or started before the RIC: restart that gNB (and the UE on it). |
