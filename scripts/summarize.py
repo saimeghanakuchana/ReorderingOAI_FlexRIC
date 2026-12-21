@@ -45,6 +45,20 @@ Metrics per repetition:
                              controller, and pattern k (of N=50)
   ctrl_d_p50/p95_ms          delay difference path2 - path1 the controller measured (target 0)
   ctrl_updates               number of spraying-rule rewrites
+                             (rack_ran: the same columns from ran_ctrl.py; d is the receiver-measured
+                             delay difference, logged for evaluation, not the control input)
+
+RAN state (FlexRIC xApp -> ran_ctrl.py; ctrl.csv for rack_ran, ran.csv for the other configurations
+while the xApp runs; after the omit period, periods with stale reports left out). Index 1/2 = path:
+  ran_q1/2_kb                RLC transmit buffer of the gNB [kB]
+  ran_w1/2_ms                predicted gNB queueing delay = buffer / capacity estimate
+  ran_hol1/2_ms              head-of-line waiting time reported by the gNB
+  ran_cap1/2_mbps, ran_rate1/2_mbps   capacity estimate (served rate while backlogged) / served rate
+  ran_mcs1/2, ran_bler1/2, ran_cqi1/2 MAC: DL MCS, DL BLER, wideband CQI
+  ran_rlc_retx1/2            RLC AM retransmissions per second
+  ran_pred_d_p50_ms          predicted delay difference path 2 - path 1 (incl. the base difference)
+  ran_pred_err_ms            median |predicted - measured| delay difference (rack_ran: measured as well)
+  ran_stale_pct              % of control periods without fresh reports from both gNBs
 
 Packet-capture metrics (runs made with -p; computed with analyze_pcap.py, after the omit period;
 --no-pcap skips them). For MPTCP, counts are summed over both subflows and percentages averaged:
@@ -152,17 +166,68 @@ def parse_ctrl(path, omit):
             rows = list(csv.DictReader(f))
     except OSError:
         return {}
-    rows = [r for r in rows if r.get("d_med_ms")]
+    # spray_ctrl.py writes a row only when it measured d; ran_ctrl.py writes one every period (d may be
+    # empty, and rows with stale RAN reports are holds, not decisions)
+    rows = [r for r in rows if r.get("d_med_ms") or "pred_d_ms" in r]
+    rows = [r for r in rows if r.get("stale", "0") != "1"]
     if not rows:
         return {}
     t0 = float(rows[0]["t_s"]) + omit
     rows = [r for r in rows if float(r["t_s"]) >= t0] or rows
     p2 = [float(r["p2"]) for r in rows]
     k = [float(r["k"]) for r in rows]
-    d = sorted(float(r["d_med_ms"]) for r in rows)
-    return {"ctrl_p2_mean": st.mean(p2), "ctrl_k_mean": st.mean(k),
-            "ctrl_d_p50_ms": d[len(d) // 2], "ctrl_d_p95_ms": d[min(len(d) - 1, int(0.95 * len(d)))],
-            "ctrl_updates": sum(int(r["applied"]) for r in rows)}
+    out = {"ctrl_p2_mean": st.mean(p2), "ctrl_k_mean": st.mean(k),
+           "ctrl_updates": sum(int(r["applied"]) for r in rows)}
+    d = sorted(float(r["d_med_ms"]) for r in rows if r.get("d_med_ms"))
+    if d:
+        out.update(ctrl_d_p50_ms=d[len(d) // 2], ctrl_d_p95_ms=d[min(len(d) - 1, int(0.95 * len(d)))])
+    return out
+
+
+def parse_ran(d, omit):
+    """RAN state logged by ran_ctrl.py (ctrl.csv of rack_ran, else ran.csv of an observing run)."""
+    rows = []
+    for name in ("ctrl.csv", "ran.csv"):
+        try:
+            with open(os.path.join(d, name)) as f:
+                rows = list(csv.DictReader(f))
+        except OSError:
+            continue
+        if rows and "pred_d_ms" in rows[0]:
+            break
+        rows = []
+    if not rows:
+        return {}
+    t0 = float(rows[0]["t_s"]) + omit
+    rows = [r for r in rows if float(r["t_s"]) >= t0]
+    if not rows:
+        return {}
+    fresh = [r for r in rows if r.get("stale") == "0"]
+    out = {"ran_stale_pct": 100.0 * (len(rows) - len(fresh)) / len(rows)}
+    if not fresh:
+        return out
+    def mean(col, scale=1.0):
+        v = [float(r[col]) * scale for r in fresh if r.get(col) not in (None, "")]
+        return st.mean(v) if v else None
+    period = (float(fresh[-1]["t_s"]) - float(fresh[0]["t_s"])) / max(1, len(fresh) - 1)
+    for i in (1, 2):
+        out["ran_q%d_kb" % i] = mean("q%d_kB" % i)
+        out["ran_w%d_ms" % i] = mean("w%d_ms" % i)
+        out["ran_hol%d_ms" % i] = mean("hol%d_ms" % i)
+        out["ran_cap%d_mbps" % i] = mean("cap%d_mbps" % i)
+        out["ran_rate%d_mbps" % i] = mean("rate%d_mbps" % i)
+        out["ran_mcs%d" % i] = mean("mcs%d" % i)
+        out["ran_bler%d" % i] = mean("bler%d" % i)
+        out["ran_cqi%d" % i] = mean("cqi%d" % i)
+        out["ran_rlc_retx%d" % i] = mean("rlc_retx%d" % i, 1.0 / period if period > 0 else 0.0)
+    pred = sorted(float(r["pred_d_ms"]) for r in fresh if r.get("pred_d_ms"))
+    if pred:
+        out["ran_pred_d_p50_ms"] = pred[len(pred) // 2]
+    err = sorted(abs(float(r["pred_d_ms"]) - float(r["d_med_ms"])) for r in fresh
+                 if r.get("pred_d_ms") and r.get("d_med_ms"))
+    if err:
+        out["ran_pred_err_ms"] = err[len(err) // 2]
+    return {k: v for k, v in out.items() if v is not None}
 
 
 def read_ue(path):
@@ -333,6 +398,7 @@ def summarize_rep(d):
     except ValueError:
         ctrl_omit = 0.0
     row.update(parse_ctrl(os.path.join(d, "ctrl.csv"), ctrl_omit))
+    row.update(parse_ran(d, ctrl_omit))
     row.update(parse_ping(os.path.join(d, "ping_idle.txt")))
     row.update(parse_ss(os.path.join(d, "ss_sender.txt")))
     if USE_PCAP and analyze_pcap is not None and any(f.endswith(".pcap") for f in os.listdir(d)):
@@ -371,6 +437,10 @@ def pcap_metrics(conns):
 
 
 CTRL_COLS = ["ctrl_p2_mean", "ctrl_k_mean", "ctrl_d_p50_ms", "ctrl_d_p95_ms", "ctrl_updates"]
+RAN_COLS = ["ran_q1_kb", "ran_q2_kb", "ran_w1_ms", "ran_w2_ms", "ran_hol1_ms", "ran_hol2_ms",
+            "ran_cap1_mbps", "ran_cap2_mbps", "ran_rate1_mbps", "ran_rate2_mbps", "ran_mcs1", "ran_mcs2",
+            "ran_bler1", "ran_bler2", "ran_cqi1", "ran_cqi2", "ran_rlc_retx1", "ran_rlc_retx2",
+            "ran_pred_d_p50_ms", "ran_pred_err_ms", "ran_stale_pct"]
 PC_COLS = ["pc_retx_arr", "pc_real_loss", "pc_spurious", "pc_reord_pct", "pc_same_reord_pct",
            "pc_late_p50_ms", "pc_late_p99_ms", "pc_late_gt5_pct", "pc_late_gt10_pct",
            "pc_owd1_p50_ms", "pc_owd1_p95_ms", "pc_owd2_p50_ms", "pc_owd2_p95_ms",
@@ -382,11 +452,11 @@ COLS = ["config", "ack", "mode", "ood", "t_reordering", "rps", "path2_netem", "p
         "partial_undo", "full_undo", "lost_retx", "dsack_ign_noundo", "dsack_ign_old", "path2_share_pct", "burst_segs",
         "dl1_lost", "dl2_lost", "dl_lost_pct", "ul1_lost", "ul2_lost", "srtt_mean_ms", "srtt_p50_ms",
         "srtt_p95_ms", "srtt_max_ms", "data_sockets", "ping_avg_ms", "ping_min_ms", "ping_max_ms",
-        "ping_loss_pct"] + PC_COLS + CTRL_COLS + ["error", "dir"]
+        "ping_loss_pct"] + PC_COLS + CTRL_COLS + RAN_COLS + ["error", "dir"]
 AGG = ["thr_rx_mbps", "iperf_retx", "retx_pct", "spurious_pct", "timeouts", "recoveries",
        "retx_per_recovery", "partial_undo", "lost_retx", "path2_share_pct", "burst_segs",
        "dl1_lost", "dl2_lost", "dl_lost_pct", "ul1_lost", "ul2_lost",
-       "srtt_mean_ms", "srtt_p95_ms", "ping_avg_ms"] + PC_COLS + CTRL_COLS
+       "srtt_mean_ms", "srtt_p95_ms", "ping_avg_ms"] + PC_COLS + CTRL_COLS + RAN_COLS
 
 
 def main(dirs):
@@ -448,6 +518,14 @@ def main(dirs):
             print("  %s (%s): controller path-2 share %s, delay difference p50 %s ms / p95 %s ms (target 0)" % (
                 r["config"], r["ack"] or "-", ms(r, "ctrl_p2_mean", "%.3f"), ms(r, "ctrl_d_p50_ms", "%.2f"),
                 ms(r, "ctrl_d_p95_ms", "%.2f")))
+    for r in agg_rows:
+        if "ran_q1_kb_mean" in r:
+            print("  %s (%s) RAN: queue %s / %s kB, hol %s / %s ms, mcs %s / %s, bler %s / %s, "
+                  "predicted delay diff %s ms%s" % (
+                      r["config"], r["ack"] or "-", ms(r, "ran_q1_kb"), ms(r, "ran_q2_kb"), ms(r, "ran_hol1_ms"),
+                      ms(r, "ran_hol2_ms"), ms(r, "ran_mcs1"), ms(r, "ran_mcs2"), ms(r, "ran_bler1", "%.3f"),
+                      ms(r, "ran_bler2", "%.3f"), ms(r, "ran_pred_d_p50_ms"),
+                      (", |pred - measured| %s ms" % ms(r, "ran_pred_err_ms")) if "ran_pred_err_ms_mean" in r else ""))
     failed = [r for r in reps if "error" in r]
     for r in failed:
         print("FAILED:", r["dir"], "-", r["error"])

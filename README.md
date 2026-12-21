@@ -1,3 +1,17 @@
+# ReorderingOAI_FlexRIC
+
+Two-gNB OAI (v2.3.0, rfsim) testbed for reordering-tolerant per-packet multipath (TCP RACK vs MPTCP),
+extended with FlexRIC: both gNBs report their MAC/RLC state over E2 to a near-RT RIC, and an xApp feeds
+a RAN-informed spraying controller (configuration `rack_ran`).
+
+- Experiments (all configurations): [notes/experiment_runbook.md](notes/experiment_runbook.md)
+- FlexRIC build, start order, the xApp and the controller: [notes/flexric_setup.md](notes/flexric_setup.md)
+- Scripts: [scripts/README.md](scripts/README.md); xApp source and build: [flexric/](flexric/)
+
+The original setup notes follow.
+
+---
+
 Image: urn:publicid:IDN+emulab.net+image+POWDER-Train-26:final-flux-5g-e2e.core-gnb
 Profile used: https://www.powderwireless.net/show-profile.php?uuid=f4a37887-f0b0-11ef-af1a-e4434b2381fc
 

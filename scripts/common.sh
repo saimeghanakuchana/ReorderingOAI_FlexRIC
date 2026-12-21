@@ -124,6 +124,33 @@ start_ctrl() {
 }
 stop_ctrl() { kill -TERM "$CTRL_PID" 2>/dev/null; wait "$CTRL_PID" 2>/dev/null; return 0; }
 
+# ---- RAN-informed spraying (ran_ctrl.py, fed by the FlexRIC xApp) -------------------------
+xapp_running() { pgrep -f "$XAPP_BIN" >/dev/null 2>&1; }
+# ran_observe_on: should the other configurations record the RAN state? (RAN_OBSERVE in config.sh)
+ran_observe_on() { case "${RAN_OBSERVE:-auto}" in 1) return 0 ;; 0) return 1 ;; *) xapp_running ;; esac; }
+# start_ranctrl <rep-dir> <control|observe>
+#   control: config rack_ran, writes the spraying rules, log ctrl.csv (options: RAN_CTRL_OPTS)
+#   observe: any other config, only records the RAN state and the share it would choose, log ran.csv
+start_ranctrl() {
+  local d=$1 mode=$2 out opts=""
+  if [ "$mode" = control ]; then out="$d/ctrl.csv"; opts=${RAN_CTRL_OPTS:-}; else out="$d/ran.csv"; fi
+  # shellcheck disable=SC2086
+  python3 "$SCRIPT_DIR/ran_ctrl.py" --mode "$mode" --udp-port "$XAPP_UDP_PORT" --gnb1 "$GNB1_NB_ID" \
+    --gnb2 "$GNB2_NB_ID" --extdn "$EXTDN" --if1 "$VETH_MAIN1" --if2 "$VETH_MAIN2" --src "$SRV_IP" \
+    --dst "$CLI_IP" --mark "$MARK" --log "$out" $opts > "$d/ran_ctrl.log" 2>&1 & RANCTRL_PID=$!
+  sleep 1
+  if ! kill -0 "$RANCTRL_PID" 2>/dev/null; then
+    RANCTRL_PID=""
+    [ "$mode" = control ] && die "ran_ctrl.py did not start (see $d/ran_ctrl.log)"
+    log "WARNING: RAN recording did not start (see $d/ran_ctrl.log); run continues without it"
+  fi
+}
+stop_ranctrl() {
+  [ -n "${RANCTRL_PID:-}" ] || return 0
+  kill -TERM "$RANCTRL_PID" 2>/dev/null; wait "$RANCTRL_PID" 2>/dev/null; RANCTRL_PID=""
+  return 0
+}
+
 # ---- run directory / metadata ------------------------------------------------
 # new_run_dir <tag> -> sets RUN_DIR (results/<stamp>_<tag>)
 new_run_dir() {
@@ -188,6 +215,7 @@ write_meta() {
     echo "ood=$(gnb_param out_of_order_delivery)"; echo "t_reordering=$(gnb_param t_reordering)"
     echo "rps=$(rps_state)"
     echo "p2=${P2:-rr}"
+    echo "xapp=$(xapp_running && echo 1 || echo 0)"
     echo "gso_max_segs=$(gso_state)"
     local nm; nm=$(dx tc qdisc show dev gre2 2>/dev/null | awk '/netem/ { for (i = 1; i <= NF; i++) if ($i == "delay" || $i == "rate") printf "%s%s ", $i, $(i+1) }' | sed 's/ $//')
     echo "path2_netem=${nm:-none}"
@@ -304,6 +332,7 @@ one_run() {
   start_server "$srv" "$mp"
   snap_counters "$d/before"
   [ "$pcap" = pcap ] && start_pcap "$d"
+  [ "${RAN_REC:-0}" = 1 ] && start_ranctrl "$d" observe
   start_ss "$d/ss_sender.txt"
   # second snapshot once slow start is over (iperf3 -O $OMIT): summarize.py takes the sender's TCP
   # counters from steady -> after, the same interval as the throughput. +0.5 s for connection setup.
@@ -311,6 +340,7 @@ one_run() {
   run_client "$where" "$srv" "$bind" "$d/iperf.json" "$mp"; local rc=$?
   wait "$steady_pid" 2>/dev/null
   stop_ss
+  [ "${RAN_REC:-0}" = 1 ] && stop_ranctrl
   [ "$pcap" = pcap ] && stop_pcap
   snap_counters "$d/after"
   echo "iperf_rc=$rc" >> "$d/run.env"

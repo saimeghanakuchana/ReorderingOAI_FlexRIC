@@ -12,6 +12,7 @@ These scripts automate [notes/RACK_and_MPTCP_setup.md](../notes/RACK_and_MPTCP_s
 | `run_mptcp.sh` | MPTCP baseline, one subflow per path. |
 | `run_all.sh` | All configurations, interleaved per repetition. |
 | `spray_ctrl.py` | Closed-loop spraying controller for `rack_ctrl` (started and stopped by `run_all.sh`). |
+| `ran_ctrl.py` | RAN-informed spraying controller for `rack_ran`, fed by the FlexRIC xApp ([flexric/](../flexric/), [notes/flexric_setup.md](../notes/flexric_setup.md)); in observe mode it records the RAN state of the other configurations. |
 | `summarize.py` | Tables (CSV + printed) from the result folders. |
 | `analyze_pcap.py` | Receiver-side analysis of the `-p` captures: delay difference between paths, reordering lateness, spurious vs real retransmissions, delivery stalls. Standard library only (runs on the Mac). |
 
@@ -131,3 +132,20 @@ a persistent shell inside the container). `rack_ctrl_pin1` = the same with ACKs 
   (pass with `sudo env CTRL_OPTS=... ./run_all.sh ...`). Larger gains oscillated in simulation.
 - limits: reacts no faster than about one one-way delay; it can only build the needed queue while
   the flow keeps the cells busy (otherwise the only lever is overloading the faster path).
+
+## RAN-informed spraying (`rack_ran`, ran_ctrl.py, FlexRIC)
+
+`sudo ./run_all.sh -c "rack rack_ctrl rack_ran" ...` adds a configuration whose split is decided from the
+gNBs' own state instead of the receiver's measurement. Both gNBs report MAC and RLC statistics over E2
+every 5 ms. The xApp `xapp_mp_ran_stats` (flexric/) forwards them over UDP (127.0.0.1:5590), and
+ran_ctrl.py does the rest:
+- predicts each path's delay as RLC queue / measured capacity + the netem backhaul delay;
+- sets the share to the capacity ratio plus a PI correction of the predicted delay difference;
+- writes the same k-of-50 iptables pattern as spray_ctrl.py.
+
+- Setup, build and start order: [notes/flexric_setup.md](../notes/flexric_setup.md).
+- `run_all.sh` refuses `rack_ran` without the xApp. While the xApp runs, every other configuration also
+  records the RAN state (`ran.csv`, `RAN_OBSERVE` in config.sh).
+- Per rep: `ctrl.csv` (rack_ran) / `ran.csv` (others), `ran_ctrl.log`; `run.env` `p2=ran`, `xapp=1`.
+  Summary columns `ran_*`; `ran_pred_err_ms` compares the predicted with the measured delay difference.
+- Tuning: `sudo env RAN_CTRL_OPTS="--target-ms 2 --kp 0.02" ./run_all.sh ...` (`python3 ran_ctrl.py -h`).

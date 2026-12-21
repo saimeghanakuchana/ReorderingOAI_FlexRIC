@@ -11,6 +11,7 @@ data behind `results_matrix.xlsx` and the poster figures.
 | `rack` | one TCP (RACK) connection, round-robin per-packet spraying, ACKs sprayed |
 | `rack_pin1` | the same, ACKs pinned to path 1 |
 | `rack_ctrl` | one TCP (RACK) connection, **closed-loop** spraying (`spray_ctrl.py` equalizes the delay of the two paths) |
+| `rack_ran` | one TCP (RACK) connection, **RAN-informed** spraying: `ran_ctrl.py` predicts each path's delay from the gNBs' RLC/MAC state, reported over E2 to FlexRIC (needs the RIC and the xApp: [flexric_setup.md](flexric_setup.md)) |
 | `mptcp` | MPTCP, one subflow per path |
 
 **Cases** (rows of the results sheet):
@@ -25,6 +26,10 @@ data behind `results_matrix.xlsx` and the poster figures.
 
 Each case is run with PDCP `outOfOrderDelivery = 1` and then `= 0`. Per-packet spraying (`gso_max_segs 1`) is
 on in every run.
+
+**With FlexRIC** (`rack_ran`): build once as in [flexric_setup.md](flexric_setup.md) section 2, start the
+nearRT-RIC before step 3 and the xApp after step 5 (section 3 there). While the xApp runs, every other
+configuration also records the RAN state (`ran.csv`).
 
 **Starting point:** the OAI core network is running ([core_ran_setup.md](core_ran_setup.md)) and the OAI RAN is built.
 Background on the setup: [two_gnb_setup.md](two_gnb_setup.md). Manual commands behind the scripts:
@@ -58,7 +63,8 @@ Copy the current versions of these files from this repo to POWDER (`/local/repos
 | `scripts/spray_ctrl.py` | closed-loop controller (`rack_ctrl`) |
 | `scripts/run_all.sh` | knows the `rack_ctrl` / `rack_ctrl_pin1` configurations |
 | `scripts/summarize.py`, `scripts/analyze_pcap.py`, `scripts/config.sh` | summary columns (`retx_segs`, `gso`, `path2_netem`, `ctrl_*`, `pc_*`) |
-| `etc/gnb_new.conf`, `etc/gnb2.conf` | gNB configs |
+| `etc/gnb_new.conf`, `etc/gnb2.conf` | gNB configs (now with the `e2_agent` section; ignored by a gNB built without `--build-e2`) |
+| `scripts/ran_ctrl.py`, `flexric/xapp_mp_ran_stats.c`, `flexric/build_flexric.sh` | FlexRIC: RAN-informed controller, xApp, build script ([flexric_setup.md](flexric_setup.md)) |
 
 Then:
 ```
@@ -236,6 +242,7 @@ All six configurations, five interleaved repetitions, with packet captures:
 ```
 sudo ./run_all.sh -c "path1 path2 rack rack_pin1 rack_ctrl mptcp" -t 60 -n 5 -p
 ```
+With FlexRIC, add `rack_ran` to the list (the xApp must be running).
 
 - **Duration:** 30 runs of about 80 s each, so about **40 min** per delay.
 - **Output:** `/mydata/results/<date>_<time>_all/<config>/repNN/`. The summary table is printed at the end and
@@ -287,6 +294,8 @@ scheme.
    - Do not repeat step 2: the namespaces are still there.
 4. Repeat **step 5**. The UEs usually get new IPs, so `net` must run again before `check`. Confirm
    `gso_max_segs: gre1 1  gre2 1` in `status`.
+5. With FlexRIC: restart the xApp after the gNBs (it reads the list of E2 nodes once). The RIC can keep
+   running.
 
 The OOD value is signalled to the UE at bearer setup. **Both gNBs and both UEs must restart.** Restarting only
 the gNBs leaves the UEs on the old setting. (One Dec 2026 "OOD = 0" folder was in fact recorded with `ood=1`:

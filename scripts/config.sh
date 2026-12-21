@@ -47,3 +47,12 @@ PING_COUNT=50                  # idle-RTT pings before each run
 PING_INTERVAL=0.2              # [s]
 SS_INTERVAL=0.1                # ss -ti sampling period at the sender [s]
 PAUSE=5                        # pause between runs [s]
+
+# ---- FlexRIC: RAN-informed spraying (notes/flexric_setup.md) ------------------
+XAPP_BIN=xapp_mp_ran_stats     # the xApp (process name, for pgrep -f)
+XAPP_UDP_PORT=5590             # the xApp sends its reports here (MP_XAPP_UDP); ran_ctrl.py listens
+GNB1_NB_ID=3584                # gNB_ID 0xe00 in gnb_new.conf = path 1
+GNB2_NB_ID=3585                # gNB_ID 0xe01 in gnb2.conf    = path 2
+# Record the RAN state (ran_ctrl.py --mode observe -> ran.csv) during every run of the other
+# configurations: auto = whenever the xApp is running, 1 = always, 0 = never.
+RAN_OBSERVE=${RAN_OBSERVE:-auto}
