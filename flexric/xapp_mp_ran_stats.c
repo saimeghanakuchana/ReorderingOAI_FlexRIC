@@ -34,6 +34,9 @@
  *   MP_XAPP_LOG       append all lines to this file as well              (default: none)
  *   MP_XAPP_PRINT_S   seconds between status lines on stdout, 0 = off    (default 1)
  *   XAPP_DURATION     FlexRIC: seconds to run, -1 = until Ctrl-C          (default here: -1)
+ *   MP_XAPP_DB        1 = also let FlexRIC write every report into its SQLite DB (default: off; the
+ *                     DB writes assert()-crash on values its tables reject, e.g. negative UL SNR.
+ *                     Needs the FlexRIC patch applied by build_flexric.sh)
  *
  * Start it after both gNBs have completed E2 setup with the nearRT-RIC (the node list is read once).
  */
@@ -302,6 +305,9 @@ int main(int argc, char* argv[])
 {
   setvbuf(stdout, NULL, _IOLBF, 0);
   setenv("XAPP_DURATION", "-1", 0);   /* run until Ctrl-C unless the user set a duration */
+  const char* db = getenv("MP_XAPP_DB");
+  if (db == NULL || strcmp(db, "1") != 0)
+    setenv("FLEXRIC_XAPP_DB_OFF", "1", 1);   /* read by the patched msg_handler_xapp.c */
 
   const char* interval = interval_from_env();
   const char* udp = getenv("MP_XAPP_UDP");
@@ -366,7 +372,8 @@ int main(int argc, char* argv[])
   printf("[mp-xapp] reporting every %s to", interval);
   for (int i = 0; i < n_dest; i++)
     printf(" %s:%u", inet_ntoa(dest[i].sin_addr), (unsigned)ntohs(dest[i].sin_port));
-  printf("%s%s. Ctrl-C to stop.\n", log_fp != NULL ? " and " : "", log_fp != NULL ? logf : "");
+  printf("%s%s; FlexRIC SQLite DB %s. Ctrl-C to stop.\n", log_fp != NULL ? " and " : "", log_fp != NULL ? logf : "",
+         getenv("FLEXRIC_XAPP_DB_OFF") != NULL ? "off" : "on");
 
   pthread_t st;
   if (print_s > 0 && pthread_create(&st, NULL, status_thread, NULL) == 0)

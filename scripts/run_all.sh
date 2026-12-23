@@ -48,8 +48,8 @@ for rep in $(seq 1 "$REPS"); do
   for c in $CONFIGS; do
     d=$(printf "%s/%s/rep%02d" "$RUN_DIR" "$c" "$rep"); mkdir -p "$d"
     log "[$c] rep $rep/$REPS"
-    RAN_REC=0
-    [[ "$c" != rack_ran* ]] && ran_observe_on && RAN_REC=1
+    RAN_REC=0                               # one_run starts ran_ctrl.py: observe (other configs) / control
+    [[ "$c" != rack_ran* ]] && ran_observe_on && RAN_REC=observe
     case "$c" in
       path1|path2)
         set_paths "$c"
@@ -72,9 +72,7 @@ for rep in $(seq 1 "$REPS"); do
         a=$ACK; [ "$c" = rack_ran_pin1 ] && a=pin1
         ( unset P2; set_paths rr "$a" )      # start from plain round-robin; ran_ctrl.py takes over
         P2=ran write_meta "$d" config="rack_ran" mode=gre ack="$a" rep="$rep"
-        start_ranctrl "$d" control
-        one_run "$d" root "$SRV_IP" "$CLI_IP" "$CLI_IP" "$SRV_IP" "" "$PCAP"
-        stop_ranctrl
+        RAN_REC=control one_run "$d" root "$SRV_IP" "$CLI_IP" "$CLI_IP" "$SRV_IP" "" "$PCAP"
         tail -1 "$d/ran_ctrl.log" >&2 ;;
       mptcp)
         set_paths path1

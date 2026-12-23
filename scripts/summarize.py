@@ -57,7 +57,13 @@ while the xApp runs; after the omit period, periods with stale reports left out)
   ran_mcs1/2, ran_bler1/2, ran_cqi1/2 MAC: DL MCS, DL BLER, wideband CQI
   ran_rlc_retx1/2            RLC AM retransmissions per second
   ran_pred_d_p50_ms          predicted delay difference path 2 - path 1 (incl. the base difference)
-  ran_pred_err_ms            median |predicted - measured| delay difference (rack_ran: measured as well)
+  ran_pred_err_ms            median |predicted - measured| delay difference, same control period
+                             (rack_ran: measured as well)
+  ran_pred_corr, ran_pred_lag_ms, ran_pred_err_lag_ms   correlation of prediction(t) with
+                             measurement(t + lag) at the best lag (0-60 ms; the receiver sees packets
+                             sent about one one-way delay earlier), that lag, and the median error there
+  ran_gate_closed_pct        % of control periods with path 2 closed by the gate (rack_ran; observe
+                             runs: when the controller would have closed it)
   ran_stale_pct              % of control periods without fresh reports from both gNBs
 
 Packet-capture metrics (runs made with -p; computed with analyze_pcap.py, after the omit period;
@@ -220,6 +226,9 @@ def parse_ran(d, omit):
         out["ran_bler%d" % i] = mean("bler%d" % i)
         out["ran_cqi%d" % i] = mean("cqi%d" % i)
         out["ran_rlc_retx%d" % i] = mean("rlc_retx%d" % i, 1.0 / period if period > 0 else 0.0)
+    gates = [r["gate"] for r in fresh if r.get("gate") in ("0", "1")]
+    if gates:
+        out["ran_gate_closed_pct"] = 100.0 * gates.count("0") / len(gates)
     pred = sorted(float(r["pred_d_ms"]) for r in fresh if r.get("pred_d_ms"))
     if pred:
         out["ran_pred_d_p50_ms"] = pred[len(pred) // 2]
@@ -227,6 +236,27 @@ def parse_ran(d, omit):
                  if r.get("pred_d_ms") and r.get("d_med_ms"))
     if err:
         out["ran_pred_err_ms"] = err[len(err) // 2]
+    # The receiver measures packets sent about one one-way delay earlier than the prediction refers to:
+    # compare prediction(t) with measurement(t + lag), lag 0..60 ms, and keep the best-correlated lag.
+    pr = [float(r["pred_d_ms"]) if r.get("pred_d_ms") else None for r in fresh]
+    me = [float(r["d_med_ms"]) if r.get("d_med_ms") else None for r in fresh]
+    best = None
+    for lag_s in range(0, 7):                                    # in control periods (10 ms)
+        pairs = [(pr[i], me[i + lag_s]) for i in range(len(pr) - lag_s)
+                 if pr[i] is not None and me[i + lag_s] is not None]
+        if len(pairs) < 30:
+            continue
+        xs, ys = [p_[0] for p_ in pairs], [p_[1] for p_ in pairs]
+        sx, sy = st.pstdev(xs), st.pstdev(ys)
+        if sx == 0 or sy == 0:
+            continue
+        mx, my = st.mean(xs), st.mean(ys)
+        corr = sum((x - mx) * (y - my) for x, y in pairs) / (len(pairs) * sx * sy)
+        if best is None or corr > best[0]:
+            e = sorted(abs(x - y) for x, y in pairs)
+            best = (corr, lag_s * period * 1000.0, e[len(e) // 2])
+    if best:
+        out["ran_pred_corr"], out["ran_pred_lag_ms"], out["ran_pred_err_lag_ms"] = best
     return {k: v for k, v in out.items() if v is not None}
 
 
@@ -440,7 +470,8 @@ CTRL_COLS = ["ctrl_p2_mean", "ctrl_k_mean", "ctrl_d_p50_ms", "ctrl_d_p95_ms", "c
 RAN_COLS = ["ran_q1_kb", "ran_q2_kb", "ran_w1_ms", "ran_w2_ms", "ran_hol1_ms", "ran_hol2_ms",
             "ran_cap1_mbps", "ran_cap2_mbps", "ran_rate1_mbps", "ran_rate2_mbps", "ran_mcs1", "ran_mcs2",
             "ran_bler1", "ran_bler2", "ran_cqi1", "ran_cqi2", "ran_rlc_retx1", "ran_rlc_retx2",
-            "ran_pred_d_p50_ms", "ran_pred_err_ms", "ran_stale_pct"]
+            "ran_pred_d_p50_ms", "ran_pred_err_ms", "ran_pred_corr", "ran_pred_lag_ms",
+            "ran_pred_err_lag_ms", "ran_gate_closed_pct", "ran_stale_pct"]
 PC_COLS = ["pc_retx_arr", "pc_real_loss", "pc_spurious", "pc_reord_pct", "pc_same_reord_pct",
            "pc_late_p50_ms", "pc_late_p99_ms", "pc_late_gt5_pct", "pc_late_gt10_pct",
            "pc_owd1_p50_ms", "pc_owd1_p95_ms", "pc_owd2_p50_ms", "pc_owd2_p95_ms",
@@ -515,7 +546,7 @@ def main(dirs):
             ms(r, "srtt_mean_ms"), ms(r, "srtt_p95_ms"), ms(r, "burst_segs")))
     for r in agg_rows:
         if "ctrl_p2_mean_mean" in r:
-            print("  %s (%s): controller path-2 share %s, delay difference p50 %s ms / p95 %s ms (target 0)" % (
+            print("  %s (%s): controller path-2 share %s, measured delay difference p50 %s ms / p95 %s ms" % (
                 r["config"], r["ack"] or "-", ms(r, "ctrl_p2_mean", "%.3f"), ms(r, "ctrl_d_p50_ms", "%.2f"),
                 ms(r, "ctrl_d_p95_ms", "%.2f")))
     for r in agg_rows:
@@ -526,6 +557,11 @@ def main(dirs):
                       ms(r, "ran_hol2_ms"), ms(r, "ran_mcs1"), ms(r, "ran_mcs2"), ms(r, "ran_bler1", "%.3f"),
                       ms(r, "ran_bler2", "%.3f"), ms(r, "ran_pred_d_p50_ms"),
                       (", |pred - measured| %s ms" % ms(r, "ran_pred_err_ms")) if "ran_pred_err_ms_mean" in r else ""))
+        if "ran_gate_closed_pct_mean" in r and r["config"] == "rack_ran":
+            print("    path 2 closed by the gate %s %% of the time" % ms(r, "ran_gate_closed_pct"))
+        if "ran_pred_corr_mean" in r:
+            print("    prediction vs measurement: best correlation %s at lag %s ms (median error there %s ms)" % (
+                ms(r, "ran_pred_corr", "%.2f"), ms(r, "ran_pred_lag_ms", "%.0f"), ms(r, "ran_pred_err_lag_ms")))
     failed = [r for r in reps if "error" in r]
     for r in failed:
         print("FAILED:", r["dir"], "-", r["error"])

@@ -142,7 +142,7 @@ start_ranctrl() {
   if ! kill -0 "$RANCTRL_PID" 2>/dev/null; then
     RANCTRL_PID=""
     [ "$mode" = control ] && die "ran_ctrl.py did not start (see $d/ran_ctrl.log)"
-    log "WARNING: RAN recording did not start (see $d/ran_ctrl.log); run continues without it"
+    log "WARNING: RAN recording did not start: $(tail -1 "$d/ran_ctrl.log" 2>/dev/null); run continues without it"
   fi
 }
 stop_ranctrl() {
@@ -332,7 +332,9 @@ one_run() {
   start_server "$srv" "$mp"
   snap_counters "$d/before"
   [ "$pcap" = pcap ] && start_pcap "$d"
-  [ "${RAN_REC:-0}" = 1 ] && start_ranctrl "$d" observe
+  # RAN_REC (set by run_all.sh): observe = record the RAN state; control = rack_ran. Started here, after
+  # the idle ping, so its log covers only the transfer (summarize.py skips the first OMIT s of it)
+  case "${RAN_REC:-0}" in observe|control) start_ranctrl "$d" "$RAN_REC" ;; esac
   start_ss "$d/ss_sender.txt"
   # second snapshot once slow start is over (iperf3 -O $OMIT): summarize.py takes the sender's TCP
   # counters from steady -> after, the same interval as the throughput. +0.5 s for connection setup.
@@ -340,7 +342,7 @@ one_run() {
   run_client "$where" "$srv" "$bind" "$d/iperf.json" "$mp"; local rc=$?
   wait "$steady_pid" 2>/dev/null
   stop_ss
-  [ "${RAN_REC:-0}" = 1 ] && stop_ranctrl
+  case "${RAN_REC:-0}" in observe|control) stop_ranctrl ;; esac
   [ "$pcap" = pcap ] && stop_pcap
   snap_counters "$d/after"
   echo "iperf_rc=$rc" >> "$d/run.env"

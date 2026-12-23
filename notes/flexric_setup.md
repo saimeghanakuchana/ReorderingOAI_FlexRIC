@@ -65,6 +65,15 @@ Every 10 ms, for each path *i*:
   - The first term (capacity feed-forward) keeps both links busy.
   - The PI term builds just enough queue on the faster path to equalize the delays.
 
+- **Gate** (added after the +20/+25 ms runs): path 2 only gets traffic while its packets would arrive
+  within RACK's tolerance. Without it, a flow whose window had collapsed never recovered: no path-1 queue
+  to hide path 2's delay, the minimum share (10 %) still arrived 20–25 ms late, SRTT (and with it
+  RACK's window) shrank to ~15 ms, and RACK kept declaring those packets lost (3–10 Mb/s, while path 1
+  alone gives ~57). When the predicted difference exceeds 10 ms at the minimum share, path 2 is closed;
+  path 1's queue then grows, and below 7 ms path 2 is reopened at the minimum share. The thresholds come
+  from the +20 ms target sweep: runs that survived had a measured difference p50 of 5–8.5 ms, collapsed
+  ones ≥ 13 ms.
+
 Compared with `rack_ctrl`, the error is known every report (no wait for packets to reach the receiver),
 and the base share follows the measured capacities instead of a fixed 0.5. At +10 ms, `rack_ctrl` put ~70 %
 on path 1 and saturated it (same throughput as RR, SRTT 37 vs 25 ms); a capacity-aware split should avoid
@@ -178,26 +187,46 @@ xApp options (environment variables):
 | `MP_XAPP_LOG` | none | also append every report line to this file (whole session, ~100 kB/s) |
 | `MP_XAPP_PRINT_S` | `1` | seconds between status lines, `0` = off |
 | `XAPP_DURATION` | `-1` | seconds to run; −1 = until Ctrl-C |
+| `MP_XAPP_DB` | off | `1` = also let FlexRIC store every report in its SQLite DB (see below) |
 
-FlexRIC itself also writes every report into an SQLite file `/tmp/xapp_db_*`. This cannot be switched off
-at this FlexRIC commit, so delete these files between sessions (`sudo rm -f /tmp/xapp_db_*`).
+FlexRIC's xApp library normally also writes every report into an SQLite file (`DB_DIR` in
+`/usr/local/etc/flexric/flexric.conf`, default `/tmp/`), and aborts the xApp if one insert fails. Its
+tables reject values OAI does report: a negative uplink SNR, or a NaN sojourn time. This crashed the xApp
+after 10–60 min of 5 ms reports (`insert_db: Assertion ... failed`). `build_flexric.sh` therefore patches
+FlexRIC (skip the DB when `FLEXRIC_XAPP_DB_OFF` is set; warn instead of abort on a failed insert), and
+this xApp sets `FLEXRIC_XAPP_DB_OFF` unless `MP_XAPP_DB=1`. The xApp's start line shows `FlexRIC SQLite DB
+off`. Its own record of every report is `MP_XAPP_LOG`.
 
-## 4. Quick test of the controller (no traffic changes)
+## 4. Quick test of the RAN recording (no spraying changes)
 
-While a transfer is running (e.g. `sudo ./run_all.sh -c rack -n 1 -t 30` in another window):
+With the xApp running, every `run_all.sh` run records the RAN state itself (`ran.csv`, observe mode,
+never touches the spraying rules). **Do not start a second `ran_ctrl.py` by hand during a run:** both
+would listen on UDP port 5590, and the run's recorder then fails to start
+(`RAN recording did not start: ... Address already in use`).
+
 ```
 cd /local/repository/scripts
-sudo python3 ran_ctrl.py --mode observe --log /tmp/ran_test.csv      # Ctrl-C after ~10 s
-column -s, -t < /tmp/ran_test.csv | cut -c1-250 | tail -5
+sudo ./run_all.sh -c rack -n 1 -t 30
+R=$(ls -d /mydata/results/*_all | tail -1)/rack/rep01
+awk -F, 'NR==1 || NR%100==0' $R/ran.csv | cut -d, -f1,8,9,11,12,15,16,19-26,31-33 | column -s, -t
 ```
-Observe mode never touches the spraying rules. Expected:
-- `stale` = 0;
-- `age1_ms`/`age2_ms` below ~10;
-- `q1_kB`/`q2_kB` and `rate*_mbps` non-zero on the loaded paths;
-- `cap*_mbps` near the single-path throughput (~55–60);
-- `mcs*` and `bler*` filled.
+One row per second of the run. During the transfer, expected:
+- `stale` = 0, `age1_ms`/`age2_ms` below ~10 (reports arrive every 5 ms);
+- `rate1_mbps` + `rate2_mbps` ≈ the run's throughput, each ≈ half with round-robin;
+- `mcs*` at the gNB's working MCS (compare `MCS (...)` in the gNB console's MAC statistics);
+- `q*_kB` and `hol*_ms` > 0 only when a path is saturated. With round-robin and spare capacity
+  (~97 of ~115 Mb/s), the queues can stay near 0;
+- `cap*_mbps` ≈ single-path throughput (~55–60) on a saturated path. On a path that never queues it is
+  only a lower bound (the highest served rate seen, or `--cap-init-mbps` 60).
 
-If it prints `no RLC reports from gNB ...`, see troubleshooting.
+`cqi*` stays 0: the gNB configs do not enable CSI-RS (`do_CSIRS`), so the UEs send no CQI reports. The
+controller does not use CQI.
+
+To run `ran_ctrl.py` by hand (e.g. while no run is active), either stop runs from recording
+(`sudo env RAN_OBSERVE=0 ./run_all.sh ...`), or have the xApp send to a second port as well
+(`MP_XAPP_UDP=127.0.0.1:5590,127.0.0.1:5591`) and use `--udp-port 5591`.
+
+If a log says `no RLC reports from gNB ...`, see troubleshooting.
 
 ## 5. Experiments
 
@@ -218,7 +247,8 @@ sudo ./run_all.sh -c "path1 path2 rack rack_ctrl rack_ran mptcp" -t 60 -n 5 -p
   | `--period` | 0.01 s | control period |
   | `--target-ms` | 0 | wanted D₂ − D₁ |
   | `--kp`, `--ki` | 0.01, 0.05 | per ms of error / per ms·s |
-  | `--pmin`, `--pmax` | 0.1, 0.9 | share limits |
+  | `--pmin`, `--pmax` | 0.1, 0.9 | share limits while path 2 is open |
+  | `--gate-ms`, `--gate-hyst-ms` | 10, 3 | close path 2 (all traffic to path 1) when the predicted delay difference exceeds 10 ms with the share already at `--pmin`; reopen below 7 ms. `--gate-ms 0` = off |
   | `--no-ff` | off | base share 0.5 instead of the capacity ratio (to isolate the feed-forward's effect) |
   | `--base-diff-ms` | netem delay of gre2 | delay difference outside the gNB queues |
   | `--calibrate TAU_S` | 0 (off) | learn the base difference from the receiver measurement |
@@ -271,10 +301,11 @@ These come from reading OAI and FlexRIC source, not from measurements:
 | xApp: `no MAC service model (142) offered` | Service models missing in `sm_dir`, or the node is a CU (not our setup). |
 | xApp status shows `ind 0/0` for a gNB | Subscription accepted but no report. The OAI agent sends MAC/RLC reports only while a UE is connected (RLC: with a DRB / PDU session). Check that UE. |
 | `ran_ctrl.py`: `no RLC reports from gNB 3584/3585` | xApp not running, wrong UDP port (`MP_XAPP_UDP` vs `XAPP_UDP_PORT`), or other gNB IDs (`seen: [...]` in the message): fix `GNB1_NB_ID`/`GNB2_NB_ID`. |
-| `ran_ctrl.py`: `Address already in use` | A `ran_ctrl.py` from an interrupted run still holds port 5590: `sudo pkill -f ran_ctrl.py`. |
+| `RAN recording did not start` / `cannot listen on UDP port 5590` | Another `ran_ctrl.py` holds the port: one started by hand, or left over from an interrupted run. `sudo pkill -f ran_ctrl.py` (section 4). |
 | `run_all.sh`: `rack_ran needs the FlexRIC xApp ... running` | Start it (section 3, step 6). |
 | FlexRIC build: `gcc-11 is not supported` / odd compile errors | Use gcc-12 (`CC_FLEXRIC=gcc-12`, default of the script). |
-| `/tmp` fills up | `/tmp/xapp_db_*` (FlexRIC's own log of every report): delete between sessions. |
+| xApp dies: `insert_db: Assertion 'rc == SQLITE_OK' ... failed` | FlexRIC's SQLite DB rejected a report (negative UL SNR, NaN). Rebuild with the current `build_flexric.sh --xapp` (patches FlexRIC, DB off); the start line must say `FlexRIC SQLite DB off`. |
+| `/tmp` or `DB_DIR` fills up | Only with `MP_XAPP_DB=1`: FlexRIC's DB grows ~250 MB/hour. Delete `xapp_db_*` between sessions. |
 
 ## 8. Relation to the AI-RAN lab (`ai-ran-lab`)
 

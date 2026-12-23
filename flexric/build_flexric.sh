@@ -63,8 +63,50 @@ EOF
   fi
 }
 
+# --- two small FlexRIC patches (idempotent) ------------------------------------------------------
+# FlexRIC's xApp library writes every indication into an SQLite DB and assert()s on any failed insert.
+# The DB tables have CHECK constraints such as pusch_snr >= 0, and floats are printed into the SQL text,
+# so a negative uplink SNR or a NaN sojourn from OAI kills the xApp (seen after ~10-60 min of
+# 5 ms reports). Our xApp does not need that DB (it has its own CSV log and the UDP stream):
+#  1. msg_handler_xapp.c: skip the DB write when FLEXRIC_XAPP_DB_OFF is set (xapp_mp_ran_stats sets it
+#     unless MP_XAPP_DB=1). Other FlexRIC xApps are unaffected.
+#  2. sqlite3_wrapper.c: a failed insert prints a warning (first 10 times) instead of aborting.
+patch_flexric() {
+  python3 - "$FLEXRIC_DIR" <<'PYEOF'
+import sys, os
+root = sys.argv[1]
+def patch(rel, edits):
+    p = os.path.join(root, rel)
+    s = open(p).read()
+    if "ReorderingOAI_FlexRIC patch" in s:
+        print("[build_flexric] %s: already patched" % rel); return
+    for old, new in edits:
+        if s.count(old) != 1:
+            sys.exit("[build_flexric] ERROR: cannot patch %s (code changed?): %r" % (rel, old[:60]))
+        s = s.replace(old, new)
+    open(p, "w").write(s)
+    print("[build_flexric] patched %s" % rel)
+patch("src/xApp/msg_handler_xapp.c", [
+    ("#include <stdio.h>\n", "#include <stdio.h>\n#include <stdlib.h>  /* ReorderingOAI_FlexRIC patch: getenv */\n"),
+    ("   write_db_xapp(&xapp->db, &ans.val.e2_node, &msg_disp.rd);",
+     "   if (getenv(\"FLEXRIC_XAPP_DB_OFF\") == NULL)   /* ReorderingOAI_FlexRIC patch */\n"
+     "     write_db_xapp(&xapp->db, &ans.val.e2_node, &msg_disp.rd);"),
+])
+patch("src/xApp/db/sqlite3/sqlite3_wrapper.c", [
+    ('  assert(rc == SQLITE_OK && "Error while inserting into the DB. Check the err_msg string for further info");',
+     '  if (rc != SQLITE_OK) {   /* ReorderingOAI_FlexRIC patch: warn instead of abort */\n'
+     '    static int n_err = 0;\n'
+     '    if (n_err++ < 10)\n'
+     '      fprintf(stderr, "[xApp DB] insert failed (%s); indication not stored\\n", err_msg ? err_msg : "?");\n'
+     '    sqlite3_free(err_msg);\n'
+     '  }'),
+])
+PYEOF
+}
+
 if [ "${1:-}" = "--xapp" ]; then
   [ -d "$FLEXRIC_DIR/build" ] || die "no FlexRIC build in $FLEXRIC_DIR/build: run ./build_flexric.sh first"
+  patch_flexric
   install_xapp_source
   cmake --build "$FLEXRIC_DIR/build" --target "$XAPP"
   log "built $FLEXRIC_DIR/build/examples/xApp/c/monitor/$XAPP"
@@ -97,7 +139,8 @@ else
   log "WARNING: $FLEXRIC_DIR is not a git checkout: cannot verify its commit"
 fi
 
-# --- 3. our xApp -----------------------------------------------------------------------------------
+# --- 3. our xApp and the patches ------------------------------------------------------------------
+patch_flexric
 install_xapp_source
 
 # --- 4. build and install --------------------------------------------------------------------------
